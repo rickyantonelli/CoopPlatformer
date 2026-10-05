@@ -5,6 +5,7 @@
 #include "OnlineSessionSettings.h"
 #include "OnlineSubsystem.h"
 #include "Interfaces/OnlineSessionInterface.h"
+#include "Interfaces/OnlineExternalUIInterface.h"
 #include <Online/OnlineSessionNames.h>
 #include "Systems/CoopGameInstance.h"
 
@@ -28,6 +29,8 @@ void UMultiplayerSessionsSubsystem::Initialize(FSubsystemCollectionBase& Collect
 			SessionInterface->OnDestroySessionCompleteDelegates.AddUObject(this, &UMultiplayerSessionsSubsystem::OnDestroySessionComplete);
 			SessionInterface->OnFindSessionsCompleteDelegates.AddUObject(this, &UMultiplayerSessionsSubsystem::OnFindSessionsComplete);
 			SessionInterface->OnJoinSessionCompleteDelegates.AddUObject(this, &UMultiplayerSessionsSubsystem::OnJoinSessionComplete);
+			// Steam holds cold-launch (+connect_lobby) invites until something is bound here, so binding in Initialize is early enough.
+			SessionInterface->OnSessionUserInviteAcceptedDelegates.AddUObject(this, &UMultiplayerSessionsSubsystem::OnSessionUserInviteAccepted);
 		}
 	}
 }
@@ -135,6 +138,71 @@ void UMultiplayerSessionsSubsystem::FindServer(FString ServerName)
 	SessionInterface->FindSessions(0, SessionSearch.ToSharedRef()); // will turn the TSharedRef to a shared pointer
 }
 
+bool UMultiplayerSessionsSubsystem::ShowInviteUI()
+{
+	if (!HasActiveSession())
+	{
+		UE_LOG(LogTemp, Warning, TEXT("ShowInviteUI: no active session to invite to."));
+		return false;
+	}
+
+	IOnlineSubsystem* OnlineSubsystem = IOnlineSubsystem::Get();
+	IOnlineExternalUIPtr ExternalUI = OnlineSubsystem ? OnlineSubsystem->GetExternalUIInterface() : nullptr;
+	if (!ExternalUI.IsValid())
+	{
+		UE_LOG(LogTemp, Warning, TEXT("ShowInviteUI: external UI interface unavailable."));
+		return false;
+	}
+
+	// Returns false if the Steam overlay is disabled for this user.
+	const bool bShown = ExternalUI->ShowInviteUI(0, MySessionName);
+	if (!bShown)
+	{
+		UE_LOG(LogTemp, Warning, TEXT("ShowInviteUI: overlay did not open (is the Steam overlay enabled?)."));
+	}
+	return bShown;
+}
+
+bool UMultiplayerSessionsSubsystem::HasActiveSession() const
+{
+	return SessionInterface.IsValid() && SessionInterface->GetNamedSession(MySessionName) != nullptr;
+}
+
+void UMultiplayerSessionsSubsystem::OnSessionUserInviteAccepted(const bool bWasSuccessful, const int32 ControllerId, FUniqueNetIdPtr UserId, const FOnlineSessionSearchResult& InviteResult)
+{
+	if (!bWasSuccessful || !InviteResult.IsValid())
+	{
+		UE_LOG(LogTemp, Warning, TEXT("OnSessionUserInviteAccepted: invite was not valid."));
+		ServerJoinDel.Broadcast(false);
+		return;
+	}
+
+	if (!SessionInterface.IsValid())
+	{
+		return;
+	}
+
+	// Let the UI switch into a "joining friend's game" state before anything travels.
+	InviteJoinStartedDel.Broadcast();
+
+	// Cancel any pending name-based search so OnFindSessionsComplete doesn't race us.
+	ServerNameToFind = "";
+
+	if (HasActiveSession())
+	{
+		// Hosting or already a client: we must leave the current session first or JoinSession fails with AlreadyInSession.
+		// Destroying the session as host will disconnect anyone connected to us.
+		PendingInviteResult = InviteResult; // copy - the reference is only valid for this callback
+		PendingInviteControllerId = ControllerId;
+		bJoinInviteAfterDestroy = true;
+		SessionInterface->DestroySession(MySessionName);
+		return;
+	}
+
+	UE_LOG(LogTemp, Warning, TEXT("OnSessionUserInviteAccepted: joining invited session."));
+	SessionInterface->JoinSession(ControllerId, MySessionName, InviteResult);
+}
+
 void UMultiplayerSessionsSubsystem::OnCreateSessionComplete(FName SessionName, bool WasSuccessful)
 {
 	// session was successfully created - so lets do some stuff
@@ -163,6 +231,22 @@ void UMultiplayerSessionsSubsystem::OnDestroySessionComplete(FName SessionName, 
 	{
 		CreateServerAfterDestroy = false;
 		CreateServer(DestroyServerName);
+		return;
+	}
+
+	if (bJoinInviteAfterDestroy)
+	{
+		bJoinInviteAfterDestroy = false;
+		if (WasSuccessful && PendingInviteResult.IsValid() && SessionInterface.IsValid())
+		{
+			UE_LOG(LogTemp, Warning, TEXT("OnDestroySessionComplete: previous session destroyed, joining invited session."));
+			SessionInterface->JoinSession(PendingInviteControllerId, MySessionName, PendingInviteResult);
+		}
+		else
+		{
+			UE_LOG(LogTemp, Warning, TEXT("OnDestroySessionComplete: could not destroy previous session, invite join aborted."));
+			ServerJoinDel.Broadcast(false);
+		}
 		return;
 	}
 
@@ -242,11 +326,17 @@ void UMultiplayerSessionsSubsystem::OnJoinSessionComplete(FName SessionName, EOn
 		UE_LOG(LogTemp, Warning, TEXT("ResolvedConnectString: Success=%d Address='%s'"), Success, *Address);
 		if (Success)
 		{
-			APlayerController* PlayerController = GetGameInstance()->GetFirstLocalPlayerController();
+			// Invite accepts can arrive mid-level-transition, when there is no local player controller yet.
+			UGameInstance* GI = GetGameInstance();
+			APlayerController* PlayerController = GI ? GI->GetFirstLocalPlayerController() : nullptr;
 			if (PlayerController)
 			{
 				GEngine->AddOnScreenDebugMessage(-1, 15.0f, FColor::Cyan, "player controller");
 				PlayerController->ClientTravel(Address, ETravelType::TRAVEL_Absolute);
+			}
+			else
+			{
+				UE_LOG(LogTemp, Warning, TEXT("OnJoinSessionComplete: no local player controller available to travel."));
 			}
 		}
 		else

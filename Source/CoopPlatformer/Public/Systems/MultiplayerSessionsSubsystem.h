@@ -12,6 +12,7 @@
 // creating a custom delegate
 DECLARE_DYNAMIC_MULTICAST_DELEGATE_OneParam(FServerCreateDelegate, bool, WasSuccessful); // name of delegate, type of parameter that we will accept, name of the parameter
 DECLARE_DYNAMIC_MULTICAST_DELEGATE_OneParam(FServerJoinDelegate, bool, WasSuccessful);
+DECLARE_DYNAMIC_MULTICAST_DELEGATE(FInviteJoinStartedDelegate);
 
 /**
  * The MultiplayerSessionsSubsystem class handles:
@@ -62,6 +63,20 @@ public:
 	void FindServer(FString ServerName);
 
 	/**
+	* Opens the Steam overlay's "Invite Friends" dialog for the current session.
+	* Only meaningful while hosting a session. Requires the Steam overlay to be enabled.
+	* @return true if the overlay was opened
+	*/
+	UFUNCTION(BlueprintCallable)
+	bool ShowInviteUI();
+
+	/**
+	* @return true if this game instance currently has a named session (hosting or joined as a client)
+	*/
+	UFUNCTION(BlueprintPure)
+	bool HasActiveSession() const;
+
+	/**
 	* When the session created delegate has been fired, travels the server
 	* @params SessionName: The name of the session
 	* @params WasSuccessful: Whether the session was created successfully
@@ -88,11 +103,31 @@ public:
 	*/
 	void OnFindSessionsComplete(bool WasSuccessful);
 
+	/**
+	* Fired by the online subsystem when the local user accepts a Steam invite or uses "Join Game" from the friends list.
+	* Covers both in-game accepts (GameLobbyJoinRequested) and cold launches (+connect_lobby on the command line).
+	* If we are already in a session (hosting or client), destroys it first and joins from OnDestroySessionComplete.
+	* @params bWasSuccessful: Whether Steam resolved the invite into a valid search result
+	* @params ControllerId: Local user index that accepted the invite
+	* @params UserId: Net id of the local user
+	* @params InviteResult: The session to join
+	*/
+	void OnSessionUserInviteAccepted(const bool bWasSuccessful, const int32 ControllerId, FUniqueNetIdPtr UserId, const FOnlineSessionSearchResult& InviteResult);
+
 	/** For creating a server after we destroy the last */
 	bool CreateServerAfterDestroy;
 
 	/** When true, OnDestroySessionComplete will ClientTravel to the main menu. */
 	bool bReturnToMainMenuAfterDestroy = false;
+
+	/** When true, OnDestroySessionComplete will join PendingInviteResult. */
+	bool bJoinInviteAfterDestroy = false;
+
+	/** Invite we are waiting to join once the current session is destroyed. */
+	FOnlineSessionSearchResult PendingInviteResult;
+
+	/** Local user index that accepted the pending invite. */
+	int32 PendingInviteControllerId = 0;
 
 	/** The name of the server to destroy */
 	FString DestroyServerName;
@@ -113,6 +148,10 @@ public:
 	/** The delegate for destroying a server */
 	UPROPERTY(BlueprintAssignable)
 	FServerJoinDelegate ServerJoinDel;
+
+	/** Fired when a Steam invite has been accepted and we have started joining (or destroying our session to join). UI should show a "joining" state. */
+	UPROPERTY(BlueprintAssignable)
+	FInviteJoinStartedDelegate InviteJoinStartedDel;
 
 	/** The level to travel to when the session is created. */
 	UPROPERTY(BlueprintReadWrite, Category = "Travel")
