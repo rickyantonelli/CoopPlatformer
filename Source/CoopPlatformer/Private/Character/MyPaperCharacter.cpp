@@ -244,11 +244,13 @@ void AMyPaperCharacter::Move(const FInputActionValue& Value)
 
 		if (Controller != nullptr)
 		{
-			if (SpriteComp)
+			if (SpriteComp && !FMath::IsNearlyZero(MovementVector.X))
 			{
 				if (HasAuthority())
 				{
-					SpriteComp->SetRelativeScale3D(OriginalFlipbookScale * FVector(MovementVector.X >= 0 ? 1.f : -1.f, 1.f, 1.f));
+					// Keep gameplay facing independent of PaperZD's frame-mirroring scale.
+					const float FacingYaw = MovementVector.X < 0.f ? 180.f : 0.f;
+					SpriteComp->SetRelativeRotation(FRotator(0.f, FacingYaw, 0.f));
 				}
 				else
 				{
@@ -742,7 +744,11 @@ void AMyPaperCharacter::MulticastApplyFriction_Implementation(int Friction, floa
 
 void AMyPaperCharacter::ServerFlipPlayer_Implementation(FVector2D MovementVector)
 {
-	SpriteComp->SetRelativeScale3D(OriginalFlipbookScale * FVector(MovementVector.X >= 0 ? 1.f : -1.f, 1.f, 1.f));
+	if (SpriteComp && !FMath::IsNearlyZero(MovementVector.X))
+	{
+		const float FacingYaw = MovementVector.X < 0.f ? 180.f : 0.f;
+		SpriteComp->SetRelativeRotation(FRotator(0.f, FacingYaw, 0.f));
+	}
 }
 
 void AMyPaperCharacter::MulticastPauseGame_Implementation(UUserWidget* myWidget)
