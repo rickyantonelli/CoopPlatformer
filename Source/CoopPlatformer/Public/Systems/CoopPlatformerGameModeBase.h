@@ -69,4 +69,8 @@ public:
 protected:
 	/** Override for BeginPlay*/
 	virtual void BeginPlay() override;
+	virtual void HandleStartingNewPlayer_Implementation(APlayerController* NewPlayer) override;
+
+private:
+	bool bAllPlayersLoaded = false;
 };

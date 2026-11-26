@@ -19,70 +19,64 @@ void ACoopPlatformerGameModeBase::BeginPlay()
 	{
 		MyGameState->BallActor = Cast<ABallActor>(BallActors[0]);
 	}
+	CheckAllPlayersLoaded();
 }
 
 void ACoopPlatformerGameModeBase::PostLogin(APlayerController* NewPlayer)
 {
 	Super::PostLogin(NewPlayer);
 
-	// print the timestamp when a player logs in
-	FTimespan TimeSinceStart = FDateTime::Now() - FDateTime(1970, 1, 1);
-	UE_LOG(LogTemp, Log, TEXT("Player Logged In at: %f seconds since epoch"), TimeSinceStart.GetTotalSeconds());
+	UE_LOG(LogTemp, Log, TEXT("Gameplay player logged in: %s"), *GetNameSafe(NewPlayer));
+}
 
-	if (!ActiveControllers.Contains(NewPlayer))
+void ACoopPlatformerGameModeBase::HandleStartingNewPlayer_Implementation(APlayerController* NewPlayer)
+{
+	if (!HasAuthority() || !IsValid(NewPlayer)) return;
+	const bool bNewController = !ActiveControllers.Contains(NewPlayer);
+	ActiveControllers.AddUnique(NewPlayer);
+	if (bNewController)
 	{
-		ActiveControllers.Add(NewPlayer);
+		bAllPlayersLoaded = false;
+		if (AMyPlayerState* PS = NewPlayer->GetPlayerState<AMyPlayerState>()) PS->IsLoaded = false;
 	}
 
-	AMyGameStateBase* MyGameState = GetGameState<AMyGameStateBase>();
-
-	if (!PlayersFull)
-	{
-		UE_LOG(LogTemp, Log, TEXT("Player Reconnect"));
-		ACharacter* PlayerCharacter = Cast<ACharacter>(NewPlayer->GetPawn());
-		if (PlayerCharacter)
-		{
-			AMyPaperCharacter* PaperPlayerCharacter = Cast<AMyPaperCharacter>(PlayerCharacter);
-			if (PaperPlayerCharacter && MyGameState)
-			{
-				UE_LOG(LogTemp, Log, TEXT("Player added: %s"), *PaperPlayerCharacter->GetName());
-
-
-				if (!MyGameState->ActivePlayers.Contains(PaperPlayerCharacter))
-				{
-					MyGameState->ActivePlayers.Add(PaperPlayerCharacter);
-				}
-
-
-				if (ActiveControllers.Num() == 2) PlayersFull = true;
-				else
-				{
-					PaperPlayerCharacter->bFirstPlayer = true;
-				}
-
-				OnPlayersChangedActivated.Broadcast(PaperPlayerCharacter);
-			}
-		}
-	}
+	// The base spawns the pawn. This hook also runs for seamless arrivals.
+	Super::HandleStartingNewPlayer_Implementation(NewPlayer);
+	AMyGameStateBase* State = GetGameState<AMyGameStateBase>();
+	AMyPaperCharacter* Character = Cast<AMyPaperCharacter>(NewPlayer->GetPawn());
+	if (!State || !Character) return;
+	const bool bNewCharacter = !State->ActivePlayers.Contains(Character);
+	State->ActivePlayers.AddUnique(Character);
+	ActivePlayers.AddUnique(Character);
+	Character->bFirstPlayer = NewPlayer->IsLocalController();
+	PlayersFull = ActiveControllers.Num() == 2 && State->ActivePlayers.Num() == 2;
+	if (bNewCharacter) OnPlayersChangedActivated.Broadcast(Character);
+	CheckAllPlayersLoaded();
 }
 
 void ACoopPlatformerGameModeBase::Logout(AController* Exiting)
 {
-	Super::Logout(Exiting);
-	UE_LOG(LogTemp, Log, TEXT("Player Disconnect"));
 	APlayerController* ExitingController = Cast<APlayerController>(Exiting);
-
 	if (ExitingController)
 	{
+		bAllPlayersLoaded = false;
 		PlayersFull = false;
-		int32 index = ActiveControllers.Find(ExitingController);
 		ActiveControllers.Remove(ExitingController);
-		AMyGameStateBase* MyGameState = GetGameState<AMyGameStateBase>();
-		if (MyGameState)
+		AMyPaperCharacter* Character = Cast<AMyPaperCharacter>(ExitingController->GetPawn());
+		ActivePlayers.RemoveAll([ExitingController, Character](const AMyPaperCharacter* Player)
 		{
-			MyGameState->ActivePlayers.RemoveAt(index);
+			return !IsValid(Player) || Player == Character || Player->GetController() == ExitingController;
+		});
+		if (AMyGameStateBase* State = GetGameState<AMyGameStateBase>())
+		{
+			State->ActivePlayers.RemoveAll([ExitingController, Character](const AMyPaperCharacter* Player)
+			{
+				return !IsValid(Player) || Player == Character || Player->GetController() == ExitingController;
+			});
+			if (!IsValid(State->BallHolder) || State->BallHolder == Character) State->SetBallHolder(nullptr);
 		}
 	}
+	Super::Logout(Exiting);
 }
 
 void ACoopPlatformerGameModeBase::GetLifetimeReplicatedProps(TArray<FLifetimeProperty>& OutLifetimeProps) const
@@ -134,11 +128,11 @@ void ACoopPlatformerGameModeBase::TeleportPlayersToCheckpoints(int32 CheckpointI
 void ACoopPlatformerGameModeBase::CheckAllPlayersLoaded()
 {
 	// Wait until both players are connected before checking
-	if (ActiveControllers.Num() < 2) return;
+	if (bAllPlayersLoaded || !HasActorBegunPlay() || ActiveControllers.Num() != 2) return;
 
 	for (APlayerController* PC : ActiveControllers)
 	{
-		if (!PC) continue;
+		if (!IsValid(PC) || !IsValid(PC->GetPawn())) return;
 
 		AMyPlayerState* PS = PC->GetPlayerState<AMyPlayerState>();
 		if (!PS || !PS->IsLoaded)
@@ -148,6 +142,7 @@ void ACoopPlatformerGameModeBase::CheckAllPlayersLoaded()
 	}
 
 	UE_LOG(LogTemp, Log, TEXT("All players loaded! Count: %d"), ActiveControllers.Num());
+	bAllPlayersLoaded = true;
 
 	// Teleport to checkpoint if one was requested for this travel
 	if (UCoopGameInstance* GI = GetGameInstance<UCoopGameInstance>())

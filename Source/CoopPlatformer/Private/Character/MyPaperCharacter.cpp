@@ -146,12 +146,16 @@ void AMyPaperCharacter::BeginPlay()
 		BackgroundLoc = Background->GetComponentLocation().Y;
 	}
 
-	if (IsLocallyControlled() && LoadingScreenWidgetClass)
-	{
-		ShowLoadingScreen();
-		ServerPlayerLoaded();
-	}
+}
 
+void AMyPaperCharacter::PawnClientRestart()
+{
+	Super::PawnClientRestart();
+	if (!IsLocallyControlled() || bGameplayLoadReported) return;
+	bGameplayLoadReported = true;
+	ShowLoadingScreen();
+	// Gameplay readiness must not depend on a widget class being assigned.
+	ServerPlayerLoaded();
 }
 
 void AMyPaperCharacter::Tick(float DeltaTime)

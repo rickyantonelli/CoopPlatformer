@@ -45,6 +45,9 @@ public:
 protected:
 	/** Override for BeginPlay*/
 	virtual void BeginPlay() override;
+	virtual void PawnClientRestart() override;
+
+	bool bGameplayLoadReported = false;
 
 	/** Called for movement input */
 	void Move(const FInputActionValue& Value);

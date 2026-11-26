@@ -42,6 +42,7 @@ class COOPPLATFORMER_API UCoopGameInstance : public UGameInstance
 	GENERATED_BODY()
 
 	virtual void Init() override;
+	virtual void Shutdown() override;
 
 
 public:
@@ -91,6 +92,12 @@ public:
 	UFUNCTION(BlueprintCallable, Category = "Travel")
 	void TravelToLevel(ENovaLevel Level, int32 CheckpointID = -1, bool bAttachBall = false);
 
+	/** Checked native travel entry point; false means no travel was queued. */
+	bool TryTravelToLevel(ENovaLevel Level, int32 CheckpointID = INDEX_NONE, bool bAttachBall = false);
+
+	/** Validate gameplay maps/checkpoints without mutating travel state. */
+	bool ValidateGameplaySelection(ENovaLevel Level, int32 CheckpointID, FString& OutError) const;
+
 	/**
 	 * Set by TravelToLevel before ServerTravel fires.
 	 * Read and cleared by CheckAllPlayersLoaded after the teleport runs.
@@ -105,4 +112,8 @@ public:
 	 */
 	UPROPERTY(BlueprintReadOnly, Category = "Travel")
 	bool bPendingAttachBall = false;
+
+private:
+	FDelegateHandle NetworkFailureHandle;
+	FDelegateHandle TravelFailureHandle;
 };

@@ -3,163 +3,180 @@
 #pragma once
 
 #include "CoreMinimal.h"
+#include "Containers/Ticker.h"
 #include "Subsystems/GameInstanceSubsystem.h"
 #include "Interfaces/OnlineSessionInterface.h"
 #include "OnlineSessionSettings.h"
 #include "Systems/ENovaLevel.h"
 #include "MultiplayerSessionsSubsystem.generated.h"
 
-// creating a custom delegate
-DECLARE_DYNAMIC_MULTICAST_DELEGATE_OneParam(FServerCreateDelegate, bool, WasSuccessful); // name of delegate, type of parameter that we will accept, name of the parameter
+class UNetDriver;
+class IOnlineSubsystem;
+
+UENUM(BlueprintType)
+enum class ELobbySessionState : uint8
+{
+	Idle,
+	Creating,
+	Destroying,
+	Searching,
+	Joining,
+	Connecting,
+	InLobby,
+	StartingGame,
+	InGame,
+	Leaving,
+	Failed
+};
+
+DECLARE_DYNAMIC_MULTICAST_DELEGATE_OneParam(FServerCreateDelegate, bool, WasSuccessful);
 DECLARE_DYNAMIC_MULTICAST_DELEGATE_OneParam(FServerJoinDelegate, bool, WasSuccessful);
 DECLARE_DYNAMIC_MULTICAST_DELEGATE(FInviteJoinStartedDelegate);
+DECLARE_DYNAMIC_MULTICAST_DELEGATE_OneParam(FLobbySessionStateDelegate, ELobbySessionState, NewState);
+DECLARE_DYNAMIC_MULTICAST_DELEGATE_OneParam(FLobbySessionErrorDelegate, const FString&, Message);
+DECLARE_DYNAMIC_MULTICAST_DELEGATE(FLobbySessionReadyDelegate);
 
-/**
- * The MultiplayerSessionsSubsystem class handles:
- * Creating and destroying servers
- * Creating and destroying sessions
- * Joining and leaving sessions
- * Transporting the player to a listen server
- */
+/** Local online-session lifecycle. Replicated lobby data lives in ALobbyGameState. */
 UCLASS()
 class COOPPLATFORMER_API UMultiplayerSessionsSubsystem : public UGameInstanceSubsystem
 {
 	GENERATED_BODY()
 
-
 public:
-	/** Default constructor for UMultiplayerSessionsSubsystem*/
 	UMultiplayerSessionsSubsystem();
+	virtual void Initialize(FSubsystemCollectionBase& Collection) override;
+	virtual void Deinitialize() override;
 
-	/** Overrides initialize to bind delegates */
-	void Initialize(FSubsystemCollectionBase& Collection) override; // these exist in the parent so thats why we use override
+	/** Starts an invite-first lobby. True means the asynchronous request was accepted. */
+	UFUNCTION(BlueprintCallable, Category = "Lobby")
+	bool HostLobby(ENovaLevel Level = ENovaLevel::World1, int32 CheckpointID = -1);
 
-	/** Overrides Deinitialize*/
-	void Deinitialize() override;
+	UFUNCTION(BlueprintCallable, Category = "Lobby")
+	bool SetLobbySelection(ENovaLevel Level, int32 CheckpointID = -1);
 
-	/** The session interface, that we bind delegates to */
-	IOnlineSessionPtr SessionInterface;
+	/** Host-only; the server also checks there are exactly two connected members. */
+	UFUNCTION(BlueprintCallable, Category = "Lobby")
+	bool StartLobbyGame();
 
-	/**
-	* Creates the server, sets properties, and destroys the server if needed
-	* @param ServerName: The name of the server
-	*/
+	UFUNCTION(BlueprintPure, Category = "Lobby")
+	bool CanStartLobbyGame() const;
+
+	/** Legacy entry point retained for existing Blueprints; still hosts the selected gameplay map directly. */
 	UFUNCTION(BlueprintCallable)
 	void CreateServer(FString ServerName);
 
-	/**
-	* Destroys the current session and sends all local players back to the main menu.
-	* The host should call this; clients are disconnected automatically when the session is destroyed.
-	* If no session exists, travels to the main menu immediately.
-	*/
-	UFUNCTION(BlueprintCallable)
-	void ReturnToMainMenu();
-
-	/**
-	* Finds the server
-	* @param ServerName: The name of the server
-	*/
+	/** Legacy name search retained for existing Blueprints. */
 	UFUNCTION(BlueprintCallable)
 	void FindServer(FString ServerName);
 
-	/**
-	* Opens the Steam overlay's "Invite Friends" dialog for the current session.
-	* Only meaningful while hosting a session. Requires the Steam overlay to be enabled.
-	* @return true if the overlay was opened
-	*/
-	UFUNCTION(BlueprintCallable)
+	UFUNCTION(BlueprintCallable, Category = "Lobby")
+	void ReturnToMainMenu();
+
+	/** Requests Steam's invite overlay. A true result is not confirmation the overlay was displayed. */
+	UFUNCTION(BlueprintCallable, Category = "Lobby")
 	bool ShowInviteUI();
 
-	/**
-	* @return true if this game instance currently has a named session (hosting or joined as a client)
-	*/
-	UFUNCTION(BlueprintPure)
+	UFUNCTION(BlueprintPure, Category = "Lobby")
 	bool HasActiveSession() const;
 
-	/**
-	* When the session created delegate has been fired, travels the server
-	* @params SessionName: The name of the session
-	* @params WasSuccessful: Whether the session was created successfully
-	*/
-	void OnCreateSessionComplete(FName SessionName, bool WasSuccessful);
+	UFUNCTION(BlueprintPure, Category = "Lobby")
+	bool IsHostingSession() const;
 
-	/**
-	* When the session destroyed delegate has been fired
-	* @params SessionName: The name of the session
-	* @params WasSuccessful: Whether the session was created successfully
-	*/
-	void OnDestroySessionComplete(FName SessionName, bool WasSuccessful);
+	UFUNCTION(BlueprintPure, Category = "Lobby")
+	bool IsBusy() const;
 
-	/**
-	* When the join session delegate has been fired, joins the server
-	* @params SessionName: The name of the session
-	* @params WasSuccessful: Whether the session was created successfully
-	*/
-	void OnJoinSessionComplete(FName SessionName, EOnJoinSessionCompleteResult::Type Result);
+	UFUNCTION(BlueprintPure, Category = "Lobby")
+	ELobbySessionState GetSessionState() const { return SessionState; }
 
-	/**
-	* When the find session delegate has been fired, attempts to join the server
-	* @params WasSuccessful: Whether the session was created successfully
-	*/
-	void OnFindSessionsComplete(bool WasSuccessful);
+	UFUNCTION(BlueprintPure, Category = "Lobby")
+	FString GetLastError() const { return LastError; }
 
-	/**
-	* Fired by the online subsystem when the local user accepts a Steam invite or uses "Join Game" from the friends list.
-	* Covers both in-game accepts (GameLobbyJoinRequested) and cold launches (+connect_lobby on the command line).
-	* If we are already in a session (hosting or client), destroys it first and joins from OnDestroySessionComplete.
-	* @params bWasSuccessful: Whether Steam resolved the invite into a valid search result
-	* @params ControllerId: Local user index that accepted the invite
-	* @params UserId: Net id of the local user
-	* @params InviteResult: The session to join
-	*/
-	void OnSessionUserInviteAccepted(const bool bWasSuccessful, const int32 ControllerId, FUniqueNetIdPtr UserId, const FOnlineSessionSearchResult& InviteResult);
-
-	/** For creating a server after we destroy the last */
-	bool CreateServerAfterDestroy;
-
-	/** When true, OnDestroySessionComplete will ClientTravel to the main menu. */
-	bool bReturnToMainMenuAfterDestroy = false;
-
-	/** When true, OnDestroySessionComplete will join PendingInviteResult. */
-	bool bJoinInviteAfterDestroy = false;
-
-	/** Invite we are waiting to join once the current session is destroyed. */
-	FOnlineSessionSearchResult PendingInviteResult;
-
-	/** Local user index that accepted the pending invite. */
-	int32 PendingInviteControllerId = 0;
-
-	/** The name of the server to destroy */
-	FString DestroyServerName;
-
-	/** The name of the server to find */
-	FString ServerNameToFind;
-
-	/** The session name */
-	FName MySessionName;
-
-	/** The FOnlineSessionSearch to look for a session */
-	TSharedPtr<FOnlineSessionSearch> SessionSearch;
-
-	/** The delegate for creating a server */
 	UPROPERTY(BlueprintAssignable)
 	FServerCreateDelegate ServerCreateDel;
 
-	/** The delegate for destroying a server */
+	/** Success now means the joined map has loaded, not just that Steam accepted the join. */
 	UPROPERTY(BlueprintAssignable)
 	FServerJoinDelegate ServerJoinDel;
 
-	/** Fired when a Steam invite has been accepted and we have started joining (or destroying our session to join). UI should show a "joining" state. */
 	UPROPERTY(BlueprintAssignable)
 	FInviteJoinStartedDelegate InviteJoinStartedDel;
 
-	/** The level to travel to when the session is created. */
+	UPROPERTY(BlueprintAssignable, Category = "Lobby")
+	FLobbySessionStateDelegate OnSessionStateChanged;
+
+	UPROPERTY(BlueprintAssignable, Category = "Lobby")
+	FLobbySessionErrorDelegate OnSessionError;
+
+	/** Fires after arrival for either the host or a joining client. */
+	UPROPERTY(BlueprintAssignable, Category = "Lobby")
+	FLobbySessionReadyDelegate OnSessionReady;
+
+	/** Gameplay destination, deliberately separate from LobbyMap. Retained for existing selectors. */
 	UPROPERTY(BlueprintReadWrite, Category = "Travel")
 	ENovaLevel PendingLevel = ENovaLevel::World1;
 
-	/** Checkpoint to teleport to after loading. -1 = no teleport (default). */
 	UPROPERTY(BlueprintReadWrite, Category = "Travel")
-	int32 PendingCheckpointID = -1;
+	int32 PendingCheckpointID = INDEX_NONE;
 
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Lobby|Travel")
+	TSoftObjectPtr<UWorld> LobbyMap;
+
+	/** Bound to the current world's online subsystem, rather than the global PIE instance. */
+	IOnlineSessionPtr SessionInterface;
+
+	/** Called by the game instance's scoped failure handlers. */
+	void HandleConnectionFailure(UWorld* World, UNetDriver* NetDriver, const FString& Message);
+
+private:
+	enum class EOperation : uint8 { None, HostLobby, LegacyHost, FindAndJoin, JoinInvite, Leave, Recover, StartGame };
+
+	UPROPERTY(Transient)
+	ELobbySessionState SessionState = ELobbySessionState::Idle;
+
+	UPROPERTY(Transient)
+	FString LastError;
+
+	EOperation Operation = EOperation::None;
+	IOnlineSubsystem* OnlineService = nullptr;
+	FName MySessionName;
+	FString RequestedServerName;
+	FString ServerNameToFind;
+	FString ExpectedMap;
+	FString PendingAddress;
+	TSharedPtr<FOnlineSessionSearch> SessionSearch;
+	FOnlineSessionSearchResult PendingInviteResult;
+	int32 PendingInviteControllerId = 0;
+	bool bDestroyPending = false;
+	bool bTravelIssued = false;
+	bool bCreateReported = false;
+	bool bHostAfterMenu = false;
+	double Deadline = 0.0;
+	TWeakObjectPtr<UWorld> TravelSourceWorld;
+	TWeakObjectPtr<UNetDriver> IgnoredOldNetDriver;
+	FTSTicker::FDelegateHandle TickerHandle;
+	FDelegateHandle CreateHandle;
+	FDelegateHandle DestroyHandle;
+	FDelegateHandle FindHandle;
+	FDelegateHandle JoinHandle;
+	FDelegateHandle InviteHandle;
+
+	bool EnsureSessionInterface();
+	bool RequestHost(const FString& ServerName, bool bLobby);
+	bool ContinueOperation();
+	bool DestroyCurrentSession();
+	bool CreateRequestedSession();
+	bool JoinRequestedSession();
+	bool QueueServerTravel(const FString& MapPath);
+	void QueueMenuTravel();
+	bool TickSession(float DeltaSeconds);
+	void CompleteArrival();
+	void ResetOperation();
+	void SetState(ELobbySessionState NewState);
+	bool ReportError(const FString& Message);
+	void FailOperation(const FString& Message, bool bCleanupSession = true);
+	void OnCreateSessionComplete(FName SessionName, bool bWasSuccessful);
+	void OnDestroySessionComplete(FName SessionName, bool bWasSuccessful);
+	void OnFindSessionsComplete(bool bWasSuccessful);
+	void OnJoinSessionComplete(FName SessionName, EOnJoinSessionCompleteResult::Type Result);
+	void OnSessionUserInviteAccepted(bool bWasSuccessful, int32 ControllerId, FUniqueNetIdPtr UserId, const FOnlineSessionSearchResult& InviteResult);
 };
-
